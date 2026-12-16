@@ -1,0 +1,24 @@
+# 用户图纸与派生缓存（绝不可入库）
+data/
+server/cache/
+*.dwg
+*.DWG
+*.dxf
+*.DXF
+
+# 第三方二进制（体积大，按上游约定不入库，使用者自行下载）
+bin/cadcraft/
+bin/udo-cli/
+*.exe
+
+# 运行时 / 编辑器 / 系统
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.log
+
+# 本地临时渲染产物
+._tmp_*.png
+release/
