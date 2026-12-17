@@ -3,19 +3,36 @@
 
 流程：
   1) 图框识别：读 DXF，找所有 A 系列横版矩形(比例≈√2=1.414)，按中心点聚类 = 图框。
-     没有图框/只有方框无标题栏时，回退为整张 contentBox 按 A4 横版输出。
+     没有图框/只有方框无标题栏时，回退为整张 contentBox 按所选纸张横版输出。
   2) 目录页：若检出“目录”字样且其所在框为独立页，置于首位(本工具不强制)。
   3) 白底灰度：底色换白；AutoCAD 默认色(深底白线)反转成黑；其余颜色按
      0.299R+0.587G+0.114B 转灰度。
-  4) 每框等比例套 A4 横版，四周留白 >= 1.5cm；按图面顺序编号 01..N 的 PNG，
+  4) 每框等比例套纸张横版(默认 A3)，四周留白 >= 1.5cm；按图面顺序编号 01..N 的 PNG，
      并合并为一个 PDF。
+
+纸张：默认 A3 横版。在真实终端运行时弹 15 秒选择框，可按键选 A4/A3/A2/A1；
+      回车或超时自动用默认 A3。非交互环境(被 Agent 调用)直接用默认，不等待。
+      也可用 --paper A2 显式指定，此时跳过选择框。
 
 依赖：python + ezdxf + numpy + Pillow；cadcraft-cli（随本 skill 的 bin/ 提供）。
 用法：
-  python planbook.py <图纸.dwg|图纸.dxf> --out <输出目录> [--python <py exe>]
-                    [--dpi 300] [--margin-cm 1.5] [--no-detect]
+  python planbook.py <图纸.dwg|图纸.dxf> --out <输出目录>
+                    [--paper A4|A3|A2|A1] [--dpi 300] [--margin-cm 1.5]
+                    [--no-prompt] [--no-detect] [--no-sort]
 """
 import os, sys, glob, hashlib, subprocess, argparse, time, re
+
+# A 系列横版幅面（厘米）：(宽, 高)
+PAPERS = {
+    'A4': (29.7, 21.0),
+    'A3': (42.0, 29.7),
+    'A2': (59.4, 42.0),
+    'A1': (84.1, 59.4),
+}
+PAPER_ORDER = ['A4', 'A3', 'A2', 'A1']  # 选择框按键 1/2/3/4 对应
+DEFAULT_PAPER = 'A3'                    # 默认 + 超时选择
+PROMPT_SECONDS = 15                     # 选择框倒计时秒数
+MAX_PAGE_PX = 7000                      # 单页长边像素上限，防 A1@300dpi 爆内存
 
 def find_root():
     here = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +46,66 @@ def find_root():
         p = np
 
 ROOT = find_root()
+
+
+def _read_key(timeout):
+    """在 timeout 秒内读取一个按键，返回字符；超时返回 None。仅 TTY 下调用。"""
+    deadline = time.time() + timeout
+    if os.name == 'nt':
+        try:
+            import msvcrt
+            while time.time() < deadline:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    return ch
+                time.sleep(0.03)
+        except Exception:
+            return None
+    else:
+        try:
+            import select
+            r, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.time()))
+            if r:
+                return sys.stdin.readline().rstrip('\n')
+        except Exception:
+            return None
+    return None
+
+
+def choose_paper(explicit=None, no_prompt=False):
+    """返回 (paper_key, (宽cm, 高cm))。
+
+    - explicit：--paper 指定的值，合法则直接采用、完全跳过选择框。
+    - 非交互 / no_prompt / 非 TTY：直接用默认 A3。
+    - 真实终端：显示 15 秒倒计时菜单，按 1/2/3/4 选 A4/A3/A2/A1，
+      回车或超时自动选默认 A3。
+    """
+    if explicit:
+        k = explicit.upper().strip()
+        if k in PAPERS:
+            return k, PAPERS[k]
+        print(f'[warn] 未知纸张 --paper {explicit}，改用默认 {DEFAULT_PAPER}')
+        return DEFAULT_PAPER, PAPERS[DEFAULT_PAPER]
+
+    interactive = (not no_prompt) and sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive:
+        print(f'[纸张] 非交互环境，使用默认 {DEFAULT_PAPER} 横版'
+              f'（可在终端运行脚本，用 15 秒选择框改纸张）')
+        return DEFAULT_PAPER, PAPERS[DEFAULT_PAPER]
+
+    print('\n  出方案本 · 选择纸张幅面（横版）')
+    for i, k in enumerate(PAPER_ORDER, 1):
+        w, h = PAPERS[k]
+        mark = '  ← 默认' if k == DEFAULT_PAPER else ''
+        print(f'    [{i}] {k}  {w}x{h} cm{mark}')
+    print('  按 1/2/3/4 选择；回车或 15 秒后自动用 A3 ...', end='', flush=True)
+
+    key = _read_key(PROMPT_SECONDS)
+    mapping = {'1': 'A4', '2': 'A3', '3': 'A2', '4': 'A1'}
+    chosen = mapping.get((key or '').strip().upper(), DEFAULT_PAPER)
+    print(f'\n[纸张] 已选 {chosen} 横版')  # 回车/超时/无效键都落在默认 A3
+    return chosen, PAPERS[chosen]
+
 
 def find_cli():
     g = glob.glob(os.path.join(ROOT, 'bin', 'cadcraft', '*', 'cadcraft-cli.exe'))
@@ -256,7 +333,7 @@ def to_white_gray(im_rgb, np, Image):
     out[bgmask] = 255
     return Image.fromarray(out, 'L')
 
-def render_one(cli, dxf, frame, name, idx, out_dir, dpi, margin_cm, np, Image):
+def render_one(cli, dxf, frame, name, idx, out_dir, dpi, margin_cm, page_cm, np, Image):
     x0, y0, x1, y1 = frame
     tmp = os.path.join(out_dir, f'._tmp_{idx}.png')
     r = subprocess.run([cli, 'convert', dxf, tmp, '--window',
@@ -274,8 +351,13 @@ def render_one(cli, dxf, frame, name, idx, out_dir, dpi, margin_cm, np, Image):
     os.remove(tmp)
     g = to_white_gray(crop, np, Image)
     mm_per_in = 2.54
-    pw, ph = int(round(29.7*dpi)), int(round(21.0*dpi))
-    mg = int(round(margin_cm/mm_per_in*dpi))
+    pw_cm, ph_cm = page_cm
+    # 大纸张(如 A1@300dpi)会爆内存/文件：长边像素超上限则自动降有效 dpi，全程统一使用
+    eff_dpi = dpi
+    if max(pw_cm, ph_cm)/mm_per_in*dpi > MAX_PAGE_PX:
+        eff_dpi = MAX_PAGE_PX*mm_per_in/max(pw_cm, ph_cm)
+    pw, ph = int(round(pw_cm/mm_per_in*eff_dpi)), int(round(ph_cm/mm_per_in*eff_dpi))
+    mg = int(round(margin_cm/mm_per_in*eff_dpi))
     uw, uh = pw-2*mg, ph-2*mg
     scale = min(uw/g.width, uh/g.height)
     nw, nh = int(round(g.width*scale)), int(round(g.height*scale))
@@ -283,21 +365,26 @@ def render_one(cli, dxf, frame, name, idx, out_dir, dpi, margin_cm, np, Image):
     page = Image.new('L', (pw, ph), 255)
     page.paste(g, ((pw-nw)//2, (ph-nh)//2))
     outp = os.path.join(out_dir, f'{idx:02d}_{sanitize(name, idx)}.png')
-    page.save(outp, dpi=(dpi, dpi))
-    return outp
+    page.save(outp, dpi=(eff_dpi, eff_dpi))
+    return eff_dpi
 
 def main():
-    ap = argparse.ArgumentParser(description='出方案本：DWG/DXF -> A4白底灰度图集(PNG+PDF)')
+    ap = argparse.ArgumentParser(description='出方案本：DWG/DXF -> 白底灰度图集(PNG+PDF)')
     ap.add_argument('src', help='DWG 或 DXF 图纸')
     ap.add_argument('--out', default=None, help='输出目录(默认 <图纸目录>/出方案本)')
+    ap.add_argument('--paper', default=None, choices=['A4', 'A3', 'A2', 'A1'],
+                    help='纸张横幅(A4/A3/A2/A1)，默认 A3；指定后跳过 15 秒选择框')
     ap.add_argument('--dpi', type=int, default=300)
     ap.add_argument('--margin-cm', type=float, default=1.5)
-    ap.add_argument('--no-detect', action='store_true', help='不检测图框，整张内容按A4输出')
+    ap.add_argument('--no-prompt', action='store_true', help='跳过选择框，直接用默认 A3')
+    ap.add_argument('--no-detect', action='store_true', help='不检测图框，整张内容按所选纸张输出')
     ap.add_argument('--no-sort', action='store_true', help='禁用智能排序(默认按规则A/B/C排)')
     args = ap.parse_args()
 
     import numpy as np
     from PIL import Image
+
+    paper_key, page_cm = choose_paper(explicit=args.paper, no_prompt=args.no_prompt)
 
     cli = find_cli()
     if not cli:
@@ -327,8 +414,8 @@ def main():
     else:
         frames = detect_frames(dxf)
         if not frames:
-            # 无图框：回退整张内容 A4 横版
-            return main_fallback(args, dxf, out_dir, np, Image, cli)
+            # 无图框：回退整张内容按所选纸张横版
+            return main_fallback(args, dxf, out_dir, np, Image, cli, page_cm)
         names, texts_per_frame = frame_names(dxf, frames)
 
     # 智能排序（规则 A 建筑 / B 多专业 / C 室内图）
@@ -344,22 +431,26 @@ def main():
         except Exception as e:
             print(f'[warn] 智能排序跳过: {e}')
 
-    print(f'检出 {len(frames)} 个 A 系列图框；DXF={dxf}')
+    print(f'检出 {len(frames)} 个 A 系列图框；DXF={dxf}；纸张 {paper_key} 横版')
     results = []
+    eff_dpi_used = args.dpi
     for i, (fr, nm) in enumerate(zip(frames, names), 1):
-        outp = render_one(cli, dxf, fr, nm, i, out_dir, args.dpi, args.margin_cm, np, Image)
-        results.append(outp)
-        print(f'[{i:02d}/{len(frames)}] {os.path.basename(outp)}  ({time.time()-t0:.0f}s)')
+        eff_dpi_used = render_one(cli, dxf, fr, nm, i, out_dir, args.dpi,
+                                  args.margin_cm, page_cm, np, Image)
+        results.append(os.path.join(
+            out_dir, f'{i:02d}_{sanitize(nm, i)}.png'))
+        print(f'[{i:02d}/{len(frames)}] {os.path.basename(results[-1])}  ({time.time()-t0:.0f}s)')
 
     pdf = os.path.join(out_dir, '出方案本_合并.pdf')
     pages = [Image.open(p).convert('L') for p in results]
-    pages[0].save(pdf, 'PDF', resolution=float(args.dpi), save_all=True, append_images=pages[1:])
+    pages[0].save(pdf, 'PDF', resolution=float(eff_dpi_used), save_all=True, append_images=pages[1:])
     print(f'PDF -> {pdf} ({os.path.getsize(pdf)/1024/1024:.1f}MB) 总耗时{time.time()-t0:.0f}s')
     print('RESULT_JSON=' + __import__('json').dumps(
-        {'frames': len(frames), 'png': results, 'pdf': pdf}, ensure_ascii=False))
+        {'frames': len(frames), 'paper': paper_key, 'png': results, 'pdf': pdf},
+        ensure_ascii=False))
 
-def main_fallback(args, dxf, out_dir, np, Image, cli):
-    """无图框：按整张绘图内容 A4 横版、留白>=1.5cm 输出。"""
+def main_fallback(args, dxf, out_dir, np, Image, cli, page_cm):
+    """无图框：按整张绘图内容、所选纸张横版、留白>=1.5cm 输出。"""
     import ezdxf
     doc = ezdxf.readfile(dxf)
     xs, ys = [], []
@@ -371,10 +462,12 @@ def main_fallback(args, dxf, out_dir, np, Image, cli):
     if not xs:
         xs = [0, 100000]; ys = [0, 70000]
     frame = (min(xs)-500, min(ys)-500, max(xs)+500, max(ys)+500)
-    outp = render_one(cli, dxf, frame, '全图', 1, out_dir, args.dpi, args.margin_cm, np, Image)
+    eff_dpi = render_one(cli, dxf, frame, '全图', 1, out_dir, args.dpi,
+                         args.margin_cm, page_cm, np, Image)
+    outp = os.path.join(out_dir, '01_全图.png')
     pdf = os.path.join(out_dir, '出方案本_合并.pdf')
-    Image.open(outp).convert('L').save(pdf, 'PDF', resolution=float(args.dpi))
-    print('未检出 A 系列图框 -> 整张内容按 A4 横版输出')
+    Image.open(outp).convert('L').save(pdf, 'PDF', resolution=float(eff_dpi))
+    print('未检出 A 系列图框 -> 整张内容按所选纸张横版输出')
     print('RESULT_JSON=' + __import__('json').dumps(
         {'frames': 0, 'fallback': True, 'png': [outp], 'pdf': pdf}, ensure_ascii=False))
 
